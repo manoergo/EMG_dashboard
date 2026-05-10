@@ -2,7 +2,7 @@
 # EMG Cloud App sin base de datos: carga temporal, análisis, gráficas RQA/MDF y descarga.
 # Pensada para Streamlit Cloud cuando NO se usará Supabase/PostgreSQL.
 # No guarda archivos ni proyectos de forma permanente.
-# v18 dashboard: agrega gráfica final interactiva con todos los canales %CMV y mantiene dashboard por canal.
+# v24 dashboard: reposo basal automático desde archivo, manual separado y análisis interactivo opcional.
 # Autor: Carlos Manuel Escobar Galindo / MERGO - INTERFA-C
 
 from io import BytesIO
@@ -413,6 +413,108 @@ def rms_interval_metrics(rms_curve, pctmvc_curve, mask):
     return out
 
 
+
+def cmv_window_metrics(signal_uv, rms_values, fs, start_s, end_s):
+    """
+    Métricas para una ventana seleccionada del archivo CMV.
+    No depende de compute_metrics; usa funciones existentes del script.
+    """
+    sig = pd.to_numeric(pd.Series(signal_uv), errors="coerce").dropna()
+    rms = pd.to_numeric(pd.Series(rms_values), errors="coerce").dropna()
+
+    out = {
+        "Inicio ventana CMV (s)": float(start_s),
+        "Fin ventana CMV (s)": float(end_s),
+        "Duración ventana (s)": float(max(0, end_s - start_s)),
+    }
+
+    if not sig.empty:
+        sig_np = sig.to_numpy(dtype=float)
+        out.update({
+            "Media señal CMV (µV)": float(np.nanmean(sig_np)),
+            "Mediana señal CMV (µV)": float(np.nanmedian(sig_np)),
+            "Desviación estándar señal CMV (µV)": float(np.nanstd(sig_np, ddof=1)) if len(sig_np) > 1 else np.nan,
+            "Mínimo señal CMV (µV)": float(np.nanmin(sig_np)),
+            "Máximo señal CMV (µV)": float(np.nanmax(sig_np)),
+            "Percentil 5 señal CMV (µV)": float(np.nanpercentile(sig_np, 5)),
+            "Percentil 95 señal CMV (µV)": float(np.nanpercentile(sig_np, 95)),
+            "IEMG (µV·s)": float(np.trapezoid(np.abs(sig_np), dx=1/fs)) if fs else np.nan,
+        })
+
+        try:
+            out["MDF (Hz)"] = median_frequency(sig_np, fs)
+        except Exception:
+            out["MDF (Hz)"] = np.nan
+
+        try:
+            out["MNF (Hz)"] = mean_frequency(sig_np, fs)
+        except Exception:
+            out["MNF (Hz)"] = np.nan
+
+        try:
+            det, rr = rqa_percent_det(sig_np)
+            out["DET (%)"] = det
+            out["Recurrencia (%)"] = rr
+        except Exception:
+            out["DET (%)"] = np.nan
+            out["Recurrencia (%)"] = np.nan
+
+    if not rms.empty:
+        rms_np = rms.to_numpy(dtype=float)
+        out.update({
+            "RMS medio de la ventana CMV (µV)": float(np.nanmean(rms_np)),
+            "Pico RMS de la ventana CMV (µV)": float(np.nanmax(rms_np)),
+            "RMS mediana de la ventana CMV (µV)": float(np.nanmedian(rms_np)),
+            "RMS percentil 95 de la ventana CMV (µV)": float(np.nanpercentile(rms_np, 95)),
+        })
+
+    return out
+
+
+
+def estimate_rest_from_file(rest_df, rest_channel_map, original_unit, fs,
+                            convert_mv_to_uv=False, final_scale_factor=1.0,
+                            remove_dc=True, dc_method="Mediana",
+                            window_ms=500):
+    """
+    Calcula reposo basal RMS automáticamente por canal usando todo el archivo de reposo.
+    """
+    out = {}
+    rows = []
+    win = max(1, int(fs * window_ms / 1000))
+
+    for muscle, col in rest_channel_map.items():
+        if col is None or col not in rest_df.columns:
+            out[muscle] = np.nan
+            rows.append({
+                "Músculo/canal": muscle,
+                "Columna reposo": col,
+                "Reposo basal RMS automático (µV)": np.nan,
+                "Observación": "Columna no encontrada"
+            })
+            continue
+
+        sig = convert_to_uv(rest_df[col], original_unit, convert_mv_to_uv, final_scale_factor)
+        if remove_dc:
+            sig = remove_dc_offset(sig, method=dc_method)
+
+        sig = pd.to_numeric(pd.Series(sig), errors="coerce").interpolate(limit_direction="both").fillna(0)
+        rms_curve = moving_rms(sig, win)
+        rest_val = float(np.nanmedian(rms_curve)) if len(rms_curve) else np.nan
+
+        out[muscle] = rest_val
+        rows.append({
+            "Músculo/canal": muscle,
+            "Columna reposo": col,
+            "Reposo basal RMS automático (µV)": rest_val,
+            "Observación": "OK"
+        })
+
+    return out, pd.DataFrame(rows)
+
+
+
+
 def median_frequency(signal_uv, fs):
     x = pd.to_numeric(pd.Series(signal_uv), errors="coerce").dropna().to_numpy(dtype=float)
     if len(x) < 8 or not fs:
@@ -511,7 +613,7 @@ def rqa_percent_det(signal_uv, emb_dim=10, delay=4, radius_pct=10.0, lmin=2, max
     return float(percent_det), float(recurrence_rate)
 
 
-def fatigue_window_analysis(signal_uv, time_values, fs, window_s=5, step_s=2.5,
+def fatigue_window_analysis(signal_uv, time_values, effective_fs, window_s=5, step_s=2.5,
                             emb_dim=10, delay=4, radius_pct=10.0, lmin=2,
                             moving_average_n=3):
     signal_uv = pd.to_numeric(pd.Series(signal_uv), errors="coerce").to_numpy(dtype=float)
@@ -1075,24 +1177,36 @@ with tabs[1]:
     else:
         df, task_metadata = read_emg_uploaded_with_metadata(task_file)
 
+        detected_fs = None
+        effective_fs = fs
+
         if task_metadata:
             st.success("Archivo TXT de OpenSignals detectado correctamente.")
             detected_fs = task_metadata.get("sampling rate", None)
             detected_labels = task_metadata.get("label", None)
             detected_columns = task_metadata.get("column", None)
 
+            if detected_fs:
+                try:
+                    effective_fs = float(detected_fs)
+                except Exception:
+                    effective_fs = fs
+
             col_meta1, col_meta2 = st.columns(2)
             with col_meta1:
-                st.write(f"**Frecuencia detectada:** {detected_fs} Hz" if detected_fs else "**Frecuencia detectada:** no disponible")
+                st.write(f"**Frecuencia detectada en TXT:** {detected_fs} Hz" if detected_fs else "**Frecuencia detectada:** no disponible")
+                st.write(f"**Frecuencia usada por la app:** {effective_fs} Hz")
             with col_meta2:
                 if detected_labels:
                     st.write("**Músculos/canales detectados:** " + ", ".join(detected_labels))
 
             if detected_fs and float(detected_fs) != float(fs):
-                st.warning(
-                    f"El archivo indica {detected_fs} Hz, pero en la barra lateral está configurado {fs} Hz. "
-                    "Usa la frecuencia detectada para que el tiempo y RMS sean correctos."
+                st.info(
+                    f"La barra lateral tiene {fs} Hz, pero el TXT indica {detected_fs} Hz. "
+                    f"Para este archivo la app usará automáticamente {effective_fs} Hz."
                 )
+        else:
+            effective_fs = fs
 
         st.subheader("Vista previa del archivo de tarea")
         st.dataframe(df.head(10), use_container_width=True)
@@ -1100,7 +1214,13 @@ with tabs[1]:
         cols = df.columns.tolist()
         possible_time_cols = detect_time_columns(cols)
         time_options = ["Crear tiempo desde frecuencia de muestreo"] + cols
-        default_time_index = time_options.index(possible_time_cols[0]) if possible_time_cols else 0
+
+        if "Tiempo_s" in cols:
+            default_time_index = time_options.index("Tiempo_s")
+        elif possible_time_cols:
+            default_time_index = time_options.index(possible_time_cols[0])
+        else:
+            default_time_index = 0
 
         col_t1, col_t2 = st.columns(2)
         with col_t1:
@@ -1111,7 +1231,61 @@ with tabs[1]:
                 ["Automático", "La columna está en número de muestra", "La columna está en segundos", "La columna está en milisegundos"]
             )
 
-        time_values = create_time_values(df, fs, time_col_option, time_mode)
+        time_values = create_time_values(df, effective_fs, time_col_option, time_mode)
+
+        st.subheader("Verificación del eje tiempo")
+        raw_duration_s = float(np.nanmax(time_values) - np.nanmin(time_values))
+        st.info(
+            f"Duración inicial calculada: {raw_duration_s:.3f} segundos "
+            f"({raw_duration_s / 60:.2f} minutos)."
+        )
+
+        time_correction_mode = st.selectbox(
+            "Corrección del eje tiempo",
+            [
+                "Usar tiempo calculado automáticamente",
+                "Forzar duración total conocida de OpenSignals",
+                "Forzar frecuencia real de muestreo"
+            ],
+            index=0,
+            help="Si OpenSignals muestra 05:27.2, escribe 327.2 segundos en la opción de duración total."
+        )
+
+        if time_correction_mode == "Forzar duración total conocida de OpenSignals":
+            real_duration_s = st.number_input(
+                "Duración real mostrada por OpenSignals (segundos)",
+                min_value=0.1,
+                value=float(raw_duration_s) if raw_duration_s > 0 else 1.0,
+                step=0.1,
+                help="Ejemplo: 05:27.2 = 327.2 segundos"
+            )
+            time_values = np.linspace(0, float(real_duration_s), len(df))
+            effective_fs = (len(df) - 1) / float(real_duration_s) if real_duration_s > 0 and len(df) > 1 else effective_fs
+            st.success(
+                f"Eje tiempo corregido a {real_duration_s:.2f} s. "
+                f"Frecuencia efectiva usada: {effective_fs:.3f} Hz."
+            )
+
+        elif time_correction_mode == "Forzar frecuencia real de muestreo":
+            forced_fs = st.number_input(
+                "Frecuencia real para reconstruir tiempo (Hz)",
+                min_value=1.0,
+                value=float(detected_fs) if detected_fs else float(fs),
+                step=1.0
+            )
+            effective_fs = float(forced_fs)
+            time_values = np.arange(len(df)) / effective_fs
+            st.success(
+                f"Eje tiempo reconstruido con {effective_fs:.3f} Hz. "
+                f"Duración final: {float(np.nanmax(time_values)):.2f} s."
+            )
+
+        final_duration_s = float(np.nanmax(time_values) - np.nanmin(time_values))
+        st.info(
+            f"Duración final usada por la app: {final_duration_s:.3f} segundos "
+            f"({final_duration_s / 60:.2f} minutos)."
+        )
+
         emg_cols = cols if time_col_option == "Crear tiempo desde frecuencia de muestreo" else [c for c in cols if c != time_col_option]
 
         # En TXT de OpenSignals, nSeq y DI no son EMG. Se excluyen automáticamente.
@@ -1123,8 +1297,6 @@ with tabs[1]:
         if not emg_cols:
             st.error("No se encontraron columnas EMG válidas. Revisa el archivo o la selección de tiempo.")
             st.stop()
-
-        st.info(f"Duración estimada: {float(np.nanmin(time_values)):.3f} a {float(np.nanmax(time_values)):.3f} segundos.")
 
         st.subheader("Asignación de columnas")
         channel_map = {}
@@ -1203,18 +1375,18 @@ with tabs[1]:
 
             if cmv_mode.startswith("Secuencial"):
                 cmv_by_channel = estimate_mvc_sequential(
-                    cmv_df, cmv_channel_map, original_unit, fs, cmv_window_ms,
+                    cmv_df, cmv_channel_map, original_unit, effective_fs, cmv_window_ms,
                     convert_mv_to_uv, final_scale_factor, remove_dc, dc_method,
                     n_sequence_segments=n_sequence_segments
                 )
             elif cmv_mode.startswith("Simultánea"):
                 cmv_by_channel = estimate_mvc_simultaneous(
-                    cmv_df, cmv_channel_map, original_unit, fs, cmv_window_ms,
+                    cmv_df, cmv_channel_map, original_unit, effective_fs, cmv_window_ms,
                     convert_mv_to_uv, final_scale_factor, remove_dc, dc_method
                 )
             else:
                 cmv_by_channel = estimate_mvc_full_file(
-                    cmv_df, cmv_channel_map, original_unit, fs, cmv_window_ms,
+                    cmv_df, cmv_channel_map, original_unit, effective_fs, cmv_window_ms,
                     convert_mv_to_uv, final_scale_factor, remove_dc, dc_method
                 )
 
@@ -1223,6 +1395,204 @@ with tabs[1]:
             ])
             st.dataframe(cmv_table, use_container_width=True)
             st.success("Estos valores automáticos de CMV serán usados para calcular %CMV, salvo que actives reemplazo manual.")
+
+            st.markdown("---")
+            st.subheader("Análisis interactivo del archivo de Contracción Máxima Voluntaria (CMV)")
+            st.info(
+                "Este módulo revisa el archivo CMV cargado. Primero muestra la ventana automática "
+                "detectada para el canal elegido y luego permite cambiarla manualmente para recalcular la CMV."
+            )
+
+            cmv_analysis_muscle = st.selectbox(
+                "Seleccionar músculo/canal para revisar CMV",
+                selected_muscles,
+                key="cmv_analysis_muscle_visible"
+            )
+
+            # Usar la asignación independiente del archivo CMV.
+            cmv_col_selected = cmv_channel_map.get(cmv_analysis_muscle, None)
+
+            if cmv_col_selected is None or cmv_col_selected not in cmv_df.columns:
+                st.warning(
+                    f"No se encontró columna CMV para {cmv_analysis_muscle}. "
+                    "Revisa la asignación independiente de columnas CMV."
+                )
+            else:
+                cmv_signal_uv = convert_to_uv(
+                    cmv_df[cmv_col_selected],
+                    original_unit,
+                    convert_mv_to_uv,
+                    final_scale_factor
+                )
+
+                if remove_dc:
+                    cmv_signal_uv = remove_dc_offset(cmv_signal_uv, method=dc_method)
+
+                cmv_signal_uv = np.asarray(cmv_signal_uv, dtype=float)
+                cmv_time = np.arange(len(cmv_signal_uv)) / effective_fs
+
+                cmv_rms_window_samples = max(1, int(effective_fs * cmv_window_ms / 1000))
+                cmv_rms_series = moving_rms(pd.Series(cmv_signal_uv), cmv_rms_window_samples)
+                cmv_rms_array = np.asarray(cmv_rms_series, dtype=float)
+
+                if len(cmv_rms_array) > 0 and np.isfinite(cmv_rms_array).any():
+                    auto_peak_idx = int(np.nanargmax(cmv_rms_array))
+                else:
+                    auto_peak_idx = 0
+
+                auto_window_duration_s = st.number_input(
+                    "Duración de ventana automática CMV (s)",
+                    min_value=0.5,
+                    max_value=10.0,
+                    value=3.0,
+                    step=0.5,
+                    key=f"cmv_auto_window_duration_{cmv_analysis_muscle}"
+                )
+
+                auto_start_s = max(0.0, (auto_peak_idx / effective_fs) - auto_window_duration_s / 2)
+                auto_end_s = min(float(np.nanmax(cmv_time)), auto_start_s + auto_window_duration_s)
+
+                st.success(
+                    f"Ventana automática detectada para {cmv_analysis_muscle}: "
+                    f"{auto_start_s:.2f} s a {auto_end_s:.2f} s"
+                )
+
+                cmv_interval_mode = st.radio(
+                    "Modo de selección de ventana CMV",
+                    ["Usar ventana automática", "Seleccionar manualmente"],
+                    horizontal=True,
+                    key=f"cmv_interval_mode_visible_{cmv_analysis_muscle}"
+                )
+
+                if cmv_interval_mode == "Seleccionar manualmente":
+                    col_cmv_i1, col_cmv_i2 = st.columns(2)
+                    with col_cmv_i1:
+                        cmv_start_s = st.number_input(
+                            "Inicio ventana CMV (s)",
+                            min_value=0.0,
+                            max_value=float(np.nanmax(cmv_time)),
+                            value=float(auto_start_s),
+                            step=0.1,
+                            key=f"cmv_start_visible_{cmv_analysis_muscle}"
+                        )
+                    with col_cmv_i2:
+                        cmv_end_s = st.number_input(
+                            "Fin ventana CMV (s)",
+                            min_value=0.0,
+                            max_value=float(np.nanmax(cmv_time)),
+                            value=float(auto_end_s),
+                            step=0.1,
+                            key=f"cmv_end_visible_{cmv_analysis_muscle}"
+                        )
+                else:
+                    cmv_start_s = auto_start_s
+                    cmv_end_s = auto_end_s
+
+                if cmv_end_s < cmv_start_s:
+                    cmv_start_s, cmv_end_s = cmv_end_s, cmv_start_s
+
+                cmv_mask = (cmv_time >= cmv_start_s) & (cmv_time <= cmv_end_s)
+                cmv_interval_signal = cmv_signal_uv[cmv_mask]
+                cmv_interval_rms = cmv_rms_array[cmv_mask]
+
+                cmv_rms_mean = float(np.nanmean(cmv_interval_rms)) if len(cmv_interval_rms) else np.nan
+                cmv_rms_peak = float(np.nanmax(cmv_interval_rms)) if len(cmv_interval_rms) else np.nan
+
+                cmv_interval_metrics = cmv_window_metrics(
+                    cmv_interval_signal,
+                    cmv_interval_rms,
+                    effective_fs,
+                    cmv_start_s,
+                    cmv_end_s
+                )
+
+                cmv_interval_metrics["Músculo/canal"] = cmv_analysis_muscle
+                cmv_interval_metrics["Columna CMV"] = cmv_col_selected
+
+                if go is not None:
+                    fig_cmv = go.Figure()
+
+                    fig_cmv.add_trace(go.Scatter(
+                        x=cmv_time,
+                        y=cmv_signal_uv,
+                        mode="lines",
+                        name="EMG CMV corregida",
+                        line=dict(width=1),
+                        opacity=0.45
+                    ))
+
+                    fig_cmv.add_trace(go.Scatter(
+                        x=cmv_time,
+                        y=cmv_rms_array,
+                        mode="lines",
+                        name="RMS CMV",
+                        line=dict(width=2.3)
+                    ))
+
+                    fig_cmv.add_vrect(
+                        x0=cmv_start_s,
+                        x1=cmv_end_s,
+                        fillcolor="rgba(255, 99, 71, 0.16)",
+                        line_width=0,
+                        layer="below"
+                    )
+                    fig_cmv.add_vline(x=cmv_start_s, line_dash="dot", line_color="red")
+                    fig_cmv.add_vline(x=cmv_end_s, line_dash="dot", line_color="red")
+
+                    fig_cmv.update_layout(
+                        title=f"CMV interactiva - {cmv_analysis_muscle}",
+                        xaxis_title="Tiempo (s)",
+                        yaxis_title="Señal / RMS (µV)",
+                        hovermode="x unified",
+                        height=520,
+                        xaxis=dict(rangeslider=dict(visible=False))
+                    )
+
+                    st.plotly_chart(fig_cmv, use_container_width=True, key=f"fig_cmv_visible_{cmv_analysis_muscle}")
+                else:
+                    st.warning("Instala Plotly para ver esta gráfica interactiva: pip install plotly")
+
+                st.subheader("Resultados de la ventana CMV seleccionada")
+
+                cmv_c1, cmv_c2, cmv_c3, cmv_c4 = st.columns(4)
+                with cmv_c1:
+                    render_metric_card("RMS medio CMV", cmv_rms_mean, " µV", "green")
+                with cmv_c2:
+                    render_metric_card("Pico RMS CMV", cmv_rms_peak, " µV", "blue")
+                with cmv_c3:
+                    render_metric_card("MDF", cmv_interval_metrics.get("MDF (Hz)"), " Hz", "orange")
+                with cmv_c4:
+                    render_metric_card("DET", cmv_interval_metrics.get("DET (%)"), " %", "red")
+
+                cmv_results_df = pd.DataFrame([cmv_interval_metrics])
+                cmv_results_df = cmv_results_df.rename(columns={
+                    "mean_uv": "Media señal CMV (µV)",
+                    "median_uv": "Mediana señal CMV (µV)",
+                    "std_uv": "Desviación estándar CMV (µV)",
+                    "min_uv": "Mínimo señal CMV (µV)",
+                    "max_uv": "Máximo señal CMV (µV)",
+                    "rms_uv": "RMS señal CMV (µV)",
+                    "iemg_uv_s": "IEMG (µV·s)",
+                    "duration_s": "Duración ventana (s)",
+                    "mdf_hz": "MDF (Hz)",
+                    "mnf_hz": "MNF (Hz)",
+                    "det_pct": "DET (%)",
+                    "recurrence_rate_pct": "Recurrencia (%)",
+                    "n_contractions": "Número de contracciones"
+                })
+
+                st.dataframe(cmv_results_df, use_container_width=True)
+
+                if st.button(
+                    f"Usar esta ventana como CMV final para {cmv_analysis_muscle}",
+                    key=f"use_cmv_window_{cmv_analysis_muscle}"
+                ):
+                    cmv_by_channel[cmv_analysis_muscle] = cmv_rms_peak
+                    st.success(
+                        f"CMV final actualizada para {cmv_analysis_muscle}: "
+                        f"{cmv_rms_peak:.4f} µV RMS"
+                    )
+
 
             if "cmv_sequential_debug" in st.session_state:
                 with st.expander("Ver detalle del cálculo secuencial de CMV", expanded=True):
@@ -1236,11 +1606,155 @@ with tabs[1]:
                 )
 
         rest_by_channel = {}
+        rest_auto_df = pd.DataFrame()
 
-        with st.expander("Ingresar CMV y reposo basal manualmente", expanded=False):
+        # Reposo basal automático desde archivo, si fue cargado.
+        if rest_file is not None:
+            st.markdown("---")
+            st.subheader("Reposo basal automático desde archivo")
+
+            rest_df, rest_metadata = read_emg_uploaded_with_metadata(rest_file)
+
+            rest_cols = list(rest_df.columns)
+            rest_emg_cols = [
+                c for c in rest_cols
+                if str(c).strip().lower() not in ["nseq", "di", "digital", "digital io", "tiempo_s", "tiempo", "time"]
+            ]
+
             st.caption(
-                "La app usará por defecto la CMV automática calculada desde el archivo. "
-                "Activa la casilla manual solo si quieres reemplazarla por un valor propio en µV RMS."
+                "La app calcula el reposo basal automáticamente usando el RMS del archivo de reposo. "
+                "Por defecto se usa la mediana del RMS móvil de todo el archivo para reducir el efecto de picos aislados."
+            )
+
+            with st.expander("Asignación de columnas del archivo de reposo", expanded=False):
+                rest_channel_map = {}
+                for i, muscle in enumerate(selected_muscles):
+                    if rest_emg_cols:
+                        default_idx = min(i, len(rest_emg_cols) - 1)
+                        rest_channel_map[muscle] = st.selectbox(
+                            f"Columna reposo para {muscle}",
+                            rest_emg_cols,
+                            index=default_idx,
+                            key=f"rest_col_map_{muscle}"
+                        )
+                    else:
+                        rest_channel_map[muscle] = None
+            rest_by_channel, rest_auto_df = estimate_rest_from_file(
+                rest_df,
+                rest_channel_map,
+                original_unit,
+                effective_fs,
+                convert_mv_to_uv,
+                final_scale_factor,
+                remove_dc,
+                dc_method,
+                rms_window_ms
+            )
+
+            st.dataframe(rest_auto_df, use_container_width=True)
+            st.success("Estos valores automáticos de reposo basal serán usados, salvo que actives reemplazo manual de reposo.")
+
+            with st.expander("Análisis interactivo opcional del archivo de reposo", expanded=False):
+                st.caption(
+                    "Úsalo solo si quieres revisar visualmente el reposo basal o seleccionar una ventana específica."
+                )
+
+                rest_analysis_muscle = st.selectbox(
+                    "Seleccionar músculo/canal para revisar reposo",
+                    selected_muscles,
+                    key="rest_analysis_muscle"
+                )
+
+                rest_col_selected = rest_channel_map.get(rest_analysis_muscle, None)
+
+                if rest_col_selected is None or rest_col_selected not in rest_df.columns:
+                    st.warning("No se encontró la columna de reposo para este músculo/canal.")
+                else:
+                    rest_signal_uv = convert_to_uv(
+                        rest_df[rest_col_selected],
+                        original_unit,
+                        convert_mv_to_uv,
+                        final_scale_factor
+                    )
+
+                    if remove_dc:
+                        rest_signal_uv = remove_dc_offset(rest_signal_uv, method=dc_method)
+
+                    rest_signal_uv = np.asarray(rest_signal_uv, dtype=float)
+                    rest_time = np.arange(len(rest_signal_uv)) / effective_fs
+                    rest_win = max(1, int(effective_fs * rms_window_ms / 1000))
+                    rest_rms_series = moving_rms(pd.Series(rest_signal_uv), rest_win)
+                    rest_rms_array = np.asarray(rest_rms_series, dtype=float)
+
+                    rest_start_s, rest_end_s = st.slider(
+                        f"Ventana de reposo para {rest_analysis_muscle} (s)",
+                        min_value=float(np.nanmin(rest_time)),
+                        max_value=float(np.nanmax(rest_time)),
+                        value=(float(np.nanmin(rest_time)), float(np.nanmax(rest_time))),
+                        step=max(float(np.nanmax(rest_time) - np.nanmin(rest_time)) / 1000, 0.001),
+                        key=f"rest_interval_{rest_analysis_muscle}"
+                    )
+
+                    rest_mask = (rest_time >= rest_start_s) & (rest_time <= rest_end_s)
+                    rest_selected_rms = rest_rms_array[rest_mask]
+                    rest_selected_val = float(np.nanmedian(rest_selected_rms)) if len(rest_selected_rms) else np.nan
+
+                    if go is not None:
+                        fig_rest = go.Figure()
+                        fig_rest.add_trace(go.Scatter(
+                            x=rest_time,
+                            y=rest_signal_uv,
+                            mode="lines",
+                            name="EMG reposo corregida",
+                            line=dict(width=1),
+                            opacity=0.45
+                        ))
+                        fig_rest.add_trace(go.Scatter(
+                            x=rest_time,
+                            y=rest_rms_array,
+                            mode="lines",
+                            name="RMS reposo",
+                            line=dict(width=2.2)
+                        ))
+                        fig_rest.add_vrect(
+                            x0=rest_start_s,
+                            x1=rest_end_s,
+                            fillcolor="rgba(46, 204, 113, 0.15)",
+                            line_width=0,
+                            layer="below"
+                        )
+                        fig_rest.update_layout(
+                            title=f"Reposo interactivo - {rest_analysis_muscle}",
+                            xaxis_title="Tiempo (s)",
+                            yaxis_title="Señal / RMS (µV)",
+                            hovermode="x unified",
+                            height=480,
+                            xaxis=dict(rangeslider=dict(visible=False))
+                        )
+                        st.plotly_chart(fig_rest, use_container_width=True, key=f"fig_rest_{rest_analysis_muscle}")
+
+                    rcol1, rcol2 = st.columns(2)
+                    with rcol1:
+                        render_metric_card("Reposo basal automático", rest_by_channel.get(rest_analysis_muscle), " µV", "green")
+                    with rcol2:
+                        render_metric_card("Reposo ventana seleccionada", rest_selected_val, " µV", "blue")
+
+                    if st.button(
+                        f"Usar esta ventana como reposo basal final para {rest_analysis_muscle}",
+                        key=f"use_rest_window_{rest_analysis_muscle}"
+                    ):
+                        rest_by_channel[rest_analysis_muscle] = rest_selected_val
+                        st.success(
+                            f"Reposo basal final actualizado para {rest_analysis_muscle}: "
+                            f"{rest_selected_val:.4f} µV RMS"
+                        )
+        else:
+            st.info("No se cargó archivo de reposo. El reposo basal quedará vacío salvo que lo ingreses manualmente.")
+
+        with st.expander("Ingresar CMV y/o reposo basal manualmente", expanded=False):
+            st.caption(
+                "La CMV manual y el reposo manual son independientes. "
+                "Puedes activar solo CMV manual, solo reposo manual o ninguno."
             )
 
             use_manual_cmv = st.checkbox(
@@ -1249,14 +1763,25 @@ with tabs[1]:
                 key="use_manual_cmv"
             )
 
+            use_manual_rest = st.checkbox(
+                "Usar valores manuales de reposo basal en lugar de los automáticos",
+                value=False,
+                key="use_manual_rest"
+            )
+
             manual_rows = []
             for muscle in selected_muscles:
                 auto_cmv = cmv_by_channel.get(muscle, np.nan)
+                auto_rest = rest_by_channel.get(muscle, np.nan)
 
                 st.markdown(f"**{muscle}**")
                 st.caption(
                     f"CMV automática calculada: "
                     f"{auto_cmv:.4f} µV RMS" if pd.notna(auto_cmv) else "CMV automática calculada: no disponible"
+                )
+                st.caption(
+                    f"Reposo basal automático: "
+                    f"{auto_rest:.4f} µV RMS" if pd.notna(auto_rest) else "Reposo basal automático: no disponible"
                 )
 
                 col_m1, col_m2 = st.columns(2)
@@ -1270,9 +1795,9 @@ with tabs[1]:
                     )
                 with col_m2:
                     manual_rest = st.number_input(
-                        f"Reposo basal para {muscle} (µV RMS)",
+                        f"Reposo basal manual para {muscle} (µV RMS)",
                         min_value=0.0,
-                        value=0.0,
+                        value=float(auto_rest) if pd.notna(auto_rest) and auto_rest > 0 else 0.0,
                         step=0.5,
                         key=f"manual_rest_{muscle}"
                     )
@@ -1280,7 +1805,7 @@ with tabs[1]:
                 if use_manual_cmv and manual_cmv > 0:
                     cmv_by_channel[muscle] = manual_cmv
 
-                if manual_rest > 0:
+                if use_manual_rest and manual_rest > 0:
                     rest_by_channel[muscle] = manual_rest
 
                 manual_rows.append({
@@ -1289,7 +1814,10 @@ with tabs[1]:
                     "Usar CMV manual": use_manual_cmv,
                     "CMV manual ingresada (µV RMS)": manual_cmv if use_manual_cmv else np.nan,
                     "CMV final usada (µV RMS)": cmv_by_channel.get(muscle, np.nan),
-                    "Reposo basal manual (µV RMS)": rest_by_channel.get(muscle, np.nan)
+                    "Reposo basal automático (µV RMS)": auto_rest,
+                    "Usar reposo manual": use_manual_rest,
+                    "Reposo basal manual ingresado (µV RMS)": manual_rest if use_manual_rest else np.nan,
+                    "Reposo basal final usado (µV RMS)": rest_by_channel.get(muscle, np.nan)
                 })
 
             manual_df = pd.DataFrame(manual_rows)
@@ -1308,7 +1836,7 @@ with tabs[1]:
             key="summary_interval"
         )
 
-        rms_window_samples = max(1, int(fs * rms_window_ms / 1000))
+        rms_window_samples = max(1, int(effective_fs * rms_window_ms / 1000))
         all_metrics = []
         all_fatigue = []
         pctmvc_dict = {}
@@ -1327,7 +1855,7 @@ with tabs[1]:
 
             signal_uv = process_emg_signal(
                 signal_uv_raw,
-                fs,
+                effective_fs,
                 remove_dc=remove_dc,
                 dc_method=dc_method,
                 use_bandpass=use_bandpass,
@@ -1343,7 +1871,7 @@ with tabs[1]:
             )
 
             rms_curve = moving_rms(signal_uv, rms_window_samples)
-            display_smooth_samples = max(1, int(fs * display_smooth_ms / 1000)) if smoothing_enabled else 1
+            display_smooth_samples = max(1, int(effective_fs * display_smooth_ms / 1000)) if smoothing_enabled else 1
             rms_curve = smooth_curve(rms_curve, display_smooth_samples)
 
             mvc_val = cmv_by_channel.get(muscle, None)
@@ -1416,7 +1944,7 @@ with tabs[1]:
             st.dataframe(pd.DataFrame([metrics_row]), use_container_width=True)
 
             fatigue_df = fatigue_window_analysis(
-                signal_uv, time_values, fs,
+                signal_uv, time_values, effective_fs,
                 window_s=fatigue_window_s,
                 step_s=fatigue_step_s,
                 emb_dim=int(rqa_emb_dim),
@@ -1760,6 +2288,7 @@ with tabs[1]:
                     "Eliminar offset DC": remove_dc,
                     "Método offset DC": dc_method,
                     "Suavizado activado": smoothing_enabled,
+                    "Frecuencia de muestreo usada (Hz)": effective_fs,
                     "Ventana RMS (ms)": rms_window_ms,
                     "Suavizado visual (ms)": display_smooth_ms,
                     "Limpieza de artefactos": use_artifact_clean,
