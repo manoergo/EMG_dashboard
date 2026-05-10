@@ -2,7 +2,7 @@
 # EMG Cloud App sin base de datos: carga temporal, análisis, gráficas RQA/MDF y descarga.
 # Pensada para Streamlit Cloud cuando NO se usará Supabase/PostgreSQL.
 # No guarda archivos ni proyectos de forma permanente.
-# v17 dashboard: selector visible de canal, intervalo manual inicio/fin y selección opcional sobre gráfica.
+# v18 dashboard: agrega gráfica final interactiva con todos los canales %CMV y mantiene dashboard por canal.
 # Autor: Carlos Manuel Escobar Galindo / MERGO - INTERFA-C
 
 from io import BytesIO
@@ -1661,6 +1661,90 @@ with tabs[1]:
 
             st.subheader(f"Tabla del intervalo %CMV - {dashboard_muscle}")
             st.dataframe(pct_summary_df, use_container_width=True)
+
+
+            st.markdown("---")
+            st.subheader("Señales EMG normalizadas a %CMV - todos los canales")
+            st.caption(
+                "Esta gráfica permite comparar todos los músculos/canales en la misma escala. "
+                "Puedes activar o desactivar canales desde la leyenda. El intervalo seleccionado se mantiene sombreado."
+            )
+
+            if go is not None:
+                fig_all_pct = go.Figure()
+
+                for muscle_name, values in pctmvc_dict.items():
+                    fig_all_pct.add_trace(go.Scatter(
+                        x=time_values,
+                        y=np.asarray(values, dtype=float),
+                        mode="lines",
+                        name=muscle_name,
+                        line=dict(width=2 if muscle_name == dashboard_muscle else 1.6),
+                        opacity=1.0 if muscle_name == dashboard_muscle else 0.75
+                    ))
+
+                # Sombreado suave del intervalo actual.
+                fig_all_pct.add_vrect(
+                    x0=pct_start,
+                    x1=pct_end,
+                    fillcolor="rgba(255, 127, 80, 0.10)",
+                    line_width=0,
+                    layer="below"
+                )
+
+                fig_all_pct.add_vline(x=pct_start, line_dash="dot", line_color="black")
+                fig_all_pct.add_vline(x=pct_end, line_dash="dot", line_color="black")
+
+                if pctcmv_thresholds:
+                    for th in pctcmv_thresholds:
+                        fig_all_pct.add_hline(
+                            y=th,
+                            line_dash="dash",
+                            line_color="red",
+                            annotation_text=f"{th:g}% CMV",
+                            annotation_position="top left"
+                        )
+
+                fig_all_pct.update_layout(
+                    title="Señales EMG normalizadas a %CMV",
+                    xaxis_title="Tiempo (s)",
+                    yaxis_title="%CMV",
+                    hovermode="x unified",
+                    height=600,
+                    margin=dict(l=50, r=150, t=70, b=70),
+                    plot_bgcolor="rgba(255, 245, 240, 0.85)",
+                    paper_bgcolor="white",
+                    xaxis=dict(
+                        range=[min_time, max_time],
+                        fixedrange=False,
+                        type="linear",
+                        showgrid=True,
+                        zeroline=False,
+                        rangeslider=dict(visible=False)
+                    ),
+                    yaxis=dict(
+                        fixedrange=False,
+                        rangemode="tozero",
+                        showgrid=True,
+                        zeroline=False
+                    ),
+                    legend=dict(
+                        title="Músculo/canal",
+                        orientation="v",
+                        yanchor="top",
+                        y=1,
+                        xanchor="left",
+                        x=1.02
+                    )
+                )
+
+                st.plotly_chart(
+                    fig_all_pct,
+                    use_container_width=True,
+                    key=f"plot_all_pct_{dashboard_muscle}"
+                )
+            else:
+                st.warning("Instala Plotly para ver la gráfica interactiva: pip install plotly")
 
         if all_metrics:
             summary_df = pd.DataFrame(all_metrics)
